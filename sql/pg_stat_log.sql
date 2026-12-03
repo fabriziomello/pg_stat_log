@@ -28,7 +28,7 @@ SELECT 1/0;
 
 SELECT pg_stat_force_next_flush();
 
-SELECT count >= 1 AS division_by_zero_ok
+SELECT count >= 1 AS division_by_zero_ok, sqlerrcode_name
 FROM pg_stat_log_data()
 WHERE elevel = 'ERROR' AND sqlerrcode = '22012';
 
