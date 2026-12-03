@@ -307,6 +307,11 @@ pg_stat_log_reset_state(PgStatLogShared *shmem, TimestampTz ts)
 
     Assert(LWLockHeldByMeInMode(&shmem->lock, LW_EXCLUSIVE));
 
+    /*
+     * After a stats file fails to load, the header holds whatever was read
+     * from the file, so set max_entries from the GUC before it is used to
+     * find the heads.
+     */
     pgstat_begin_changecount_write(&shmem->changecount);
     s->max_entries = pg_stat_log_max;
     s->num_entries = 0;
@@ -413,10 +418,6 @@ pg_stat_log_reset_all_cb(TimestampTz ts)
 
     LWLockAcquire(&shmem->lock, LW_EXCLUSIVE);
 
-    /*
-     * After a stats file fails to load, the header holds whatever was read
-     * from the file, so size the block from the GUC instead.
-     */
     pg_stat_log_reset_state(shmem, ts);
 
     LWLockRelease(&shmem->lock);
