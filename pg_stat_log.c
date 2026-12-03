@@ -656,15 +656,6 @@ pg_stat_log_log_reaches_server(void)
 static void
 pg_stat_log_disconnect_cb(int code, Datum arg)
 {
-    PgStatLogKey key = {
-        .backend_type = MyBackendType,
-        .dboid        = MyDatabaseId,
-        .userid       = MyProc->roleId,
-        .elevel       = LOG,
-        .sqlerrcode   = PGSTAT_LOG_ERRCODE_DISCONNECTION,
-        .queryid      = 0,
-    };
-
     /* PostgresMain installs log_disconnections only after InitPostgres() */
     if (!IsNormalProcessingMode())
         return;
@@ -672,8 +663,19 @@ pg_stat_log_disconnect_cb(int code, Datum arg)
     if (!pg_stat_log_tracks_level(LOG) || !pg_stat_log_log_reaches_server())
         return;
 
-    /* The record is written after MyBEEntry is cleared, so its %Q is 0 */
-    pg_stat_log_count(&key);
+    {
+        PgStatLogKey key = {
+            .backend_type = MyBackendType,
+            .dboid        = MyDatabaseId,
+            .userid       = MyProc->roleId,
+            .elevel       = LOG,
+            .sqlerrcode   = PGSTAT_LOG_ERRCODE_DISCONNECTION,
+            .queryid      = 0,
+        };
+
+        /* The record is written after MyBEEntry is cleared, so its %Q is 0 */
+        pg_stat_log_count(&key);
+    }
 }
 
 /*
