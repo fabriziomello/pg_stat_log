@@ -733,6 +733,10 @@ pg_stat_log_startup_xact_cb(XactEvent event, void *arg)
 static void
 pg_stat_log_emit_hook(ErrorData *edata)
 {
+    /*
+     * A message logged while counting re-enters this hook. Skip it entirely,
+     * including the previous hook, so counting cannot recurse.
+     */
     if (in_emit_log_hook)
         return;
 
@@ -1036,6 +1040,12 @@ pg_stat_log_info(PG_FUNCTION_ARGS)
     s     = pg_stat_log_get_stats(shmem);
 
     LWLockAcquire(&shmem->lock, LW_SHARED);
+
+    /*
+     * max_entries and num_entries sit inside the changecounted stats block,
+     * but every writer holds this lock exclusively, so a shared lock is
+     * enough to read a consistent header here.
+     */
     values[0] = Int32GetDatum(s->max_entries);
     values[1] = Int32GetDatum(s->num_entries);
     values[2] = Int64GetDatum((int64) shmem->n_dropped);
