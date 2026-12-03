@@ -301,6 +301,45 @@ $num_entries = $node->safe_psql('postgres', q(
 ));
 ok($num_entries > 0, "new entries tracked after lowering max_entries");
 
+# Helpers for the tests below, which edit the stats file written at the last
+# clean stop.
+sub read_stats_file
+{
+	my ($file) = @_;
+
+	open my $fh, '<:raw', $file or die "could not read $file: $!";
+	local $/;
+	my $data = <$fh>;
+	close $fh;
+	return $data;
+}
+
+sub write_stats_file
+{
+	my ($file, $data) = @_;
+
+	open my $fh, '>:raw', $file or die "could not write $file: $!";
+	print $fh $data;
+	close $fh;
+}
+
+# Offset of the PgStatLog header (magic, layout version, max_entries,
+# num_entries) of a non-empty block, or -1 when there is none.
+sub find_log_block
+{
+	my ($data, $max_entries) = @_;
+	my $header = pack('LL', 0x50534C47, 1);
+	my $pos = -1;
+
+	while (($pos = index($data, $header, $pos + 1)) >= 0)
+	{
+		my ($file_max, $file_num) = unpack('ll', substr($data, $pos + 8, 8));
+		return $pos
+		  if $file_max == $max_entries && $file_num > 0 && $file_num <= $file_max;
+	}
+	return -1;
+}
+
 # ---------------------------------------------------------------
 # Test 8: Stats discarded when the persisted layout header is corrupt
 # ---------------------------------------------------------------
@@ -312,41 +351,24 @@ $max_entries = $node->safe_psql('postgres', q(
 $node->stop;
 
 my $statfile = $node->data_dir . '/pg_stat/pgstat.stat';
-my $statdata;
-{
-	open my $statfh, '<:raw', $statfile
-	  or die "could not read $statfile: $!";
-	local $/;
-	$statdata = <$statfh>;
-	close $statfh;
-}
+my $statdata = read_stats_file($statfile);
 
-# Find the PgStatLog header (magic, layout version, max_entries, num_entries)
-# and corrupt its magic.
-my $header = pack('LL', 0x50534C47, 1);
-my $pos = -1;
-while (($pos = index($statdata, $header, $pos + 1)) >= 0)
-{
-	my ($file_max, $file_num) = unpack('ll', substr($statdata, $pos + 8, 8));
-	last if $file_max == $max_entries && $file_num > 0 && $file_num <= $file_max;
-}
+# Corrupt the magic of the PgStatLog header.
+my $pos = find_log_block($statdata, $max_entries);
 ok($pos >= 0, "found the pg_stat_log block in the stats file");
 BAIL_OUT("could not locate the pg_stat_log block in $statfile") if $pos < 0;
 
 substr($statdata, $pos, 4) = pack('L', 0);
-open my $outfh, '>:raw', $statfile
-  or die "could not write $statfile: $!";
-print $outfh $statdata;
-close $outfh;
+write_stats_file($statfile, $statdata);
 
-my $log_offset_p3 = -s $node->logfile;
+my $log_offset_corrupt = -s $node->logfile;
 $node->start;
 
 $num_entries = $node->safe_psql('postgres', q(
 	SELECT num_entries FROM pg_stat_log_info()
 ));
 is($num_entries, "0", "persisted stats discarded after header corruption");
-ok($node->log_contains(qr/pg_stat_log: discarding persisted stats/, $log_offset_p3),
+ok($node->log_contains(qr/pg_stat_log: discarding persisted stats/, $log_offset_corrupt),
 	"corrupt persisted block is reported as discarded");
 
 done_testing();
