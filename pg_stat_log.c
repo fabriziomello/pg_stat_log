@@ -109,6 +109,14 @@ typedef struct PgStatLogKey
 } PgStatLogKey;
 
 /*
+ * Identifies the persisted PgStatLog layout.  Bump the version whenever the
+ * block or its slot layout changes; max_entries only catches changes to the
+ * block length.
+ */
+#define PGSTAT_LOG_LAYOUT_MAGIC   0x50534C47 /* "PSLG" */
+#define PGSTAT_LOG_LAYOUT_VERSION 1
+
+/*
  * Stats data block. Variable-length: a header followed by a payload laid out
  * as (entries first to keep 8-byte alignment without padding):
  *
@@ -134,9 +142,11 @@ typedef struct PgStatLogKey
  */
 typedef struct PgStatLog
 {
-    int  max_entries;
-    int  num_entries;
-    char data[FLEXIBLE_ARRAY_MEMBER];
+    uint32 magic;
+    uint32 layout_version;
+    int    max_entries;
+    int    num_entries;
+    char   data[FLEXIBLE_ARRAY_MEMBER];
 } PgStatLog;
 
 /*
@@ -387,8 +397,10 @@ pg_stat_log_reset_state(PgStatLogShared *shmem, TimestampTz ts)
      * find the heads.
      */
     pgstat_begin_changecount_write(&shmem->changecount);
-    s->max_entries = pg_stat_log_max;
-    s->num_entries = 0;
+    s->magic          = PGSTAT_LOG_LAYOUT_MAGIC;
+    s->layout_version = PGSTAT_LOG_LAYOUT_VERSION;
+    s->max_entries    = pg_stat_log_max;
+    s->num_entries    = 0;
     memset(pg_stat_log_heads(s), 0xFF, sizeof(int32) * (Size) s->max_entries);
     pgstat_end_changecount_write(&shmem->changecount);
 
