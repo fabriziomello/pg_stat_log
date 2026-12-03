@@ -264,20 +264,38 @@ StaticAssertDecl(sizeof(PgStatLogSlot) % sizeof(int64) == 0,
 /*
  * Errcode name lookup
  */
+static int
+pg_stat_log_errcode_cmp(const void *a, const void *b)
+{
+    const PgStatLogErrCode *ea = (const PgStatLogErrCode *) a;
+    const PgStatLogErrCode *eb = (const PgStatLogErrCode *) b;
+
+    if (ea->sqlerrcode < eb->sqlerrcode)
+        return -1;
+    if (ea->sqlerrcode > eb->sqlerrcode)
+        return 1;
+    return 0;
+}
+
 static const char *
 pg_stat_log_errcode_name(int sqlerrcode)
 {
+    const PgStatLogErrCode  key = {sqlerrcode, NULL};
+    const PgStatLogErrCode *found;
+
     for (int i = 0; i < PGSTAT_LOG_NUM_EVENTS; i++)
     {
         if (pg_stat_log_lifecycle_codes[i].sqlerrcode == sqlerrcode)
             return pg_stat_log_lifecycle_codes[i].name;
     }
-    for (int i = 0; pg_stat_log_errcodes[i].name != NULL; i++)
-    {
-        if (pg_stat_log_errcodes[i].sqlerrcode == sqlerrcode)
-            return pg_stat_log_errcodes[i].name;
-    }
-    return NULL;
+
+    found = bsearch(&key,
+                    pg_stat_log_errcodes,
+                    PGSTAT_LOG_NUM_ERRCODES,
+                    sizeof(PgStatLogErrCode),
+                    pg_stat_log_errcode_cmp);
+
+    return found != NULL ? found->name : NULL;
 }
 
 /*
