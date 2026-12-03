@@ -412,20 +412,34 @@ pg_stat_log_slot_matches(const PgStatLogSlot *slot, const PgStatLogKey *key)
 /*
  * pg_stat_log_find_slot — find the slot for a key in a bucket chain
  *
- * Returns NULL when the key is not present.
+ * Returns NULL when the key is not present. A slot only ever links to an
+ * older one, so a link that leaves the live slots or fails to move to an
+ * older slot means the chain is corrupt: *corrupt is set and NULL returned.
  */
 static PgStatLogSlot *
-pg_stat_log_find_slot(PgStatLog *s, uint32 bucket, const PgStatLogKey *key)
+pg_stat_log_find_slot(PgStatLog *s, uint32 bucket, const PgStatLogKey *key, bool *corrupt)
 {
     PgStatLogSlot *entries = pg_stat_log_entries(s);
+    int32          limit   = s->num_entries;
     int32          idx     = pg_stat_log_heads(s)[bucket];
+
+    *corrupt = false;
 
     for (; idx != -1; idx = entries[idx].next)
     {
-        PgStatLogSlot *slot = &entries[idx];
+        PgStatLogSlot *slot;
 
+        if (idx < 0 || idx >= limit)
+        {
+            *corrupt = true;
+            return NULL;
+        }
+
+        slot = &entries[idx];
         if (pg_stat_log_slot_matches(slot, key))
             return slot;
+
+        limit = idx;
     }
 
     return NULL;
@@ -616,6 +630,7 @@ pg_stat_log_count(const PgStatLogKey *key)
     PgStatLogSlot   *slot;
     int32           *heads;
     uint32           bucket;
+    bool             corrupt;
 
     shmem = (PgStatLogShared *) pgstat_get_custom_shmem_data(PGSTAT_KIND_LOG);
 
@@ -632,7 +647,10 @@ pg_stat_log_count(const PgStatLogKey *key)
 
     bucket = pg_stat_log_hash_key(key) % s->max_entries;
 
-    slot = pg_stat_log_find_slot(s, bucket, key);
+    slot = pg_stat_log_find_slot(s, bucket, key, &corrupt);
+    if (corrupt)
+        pg_stat_log_reset_state(shmem, GetCurrentTimestamp());
+
     if (slot != NULL)
     {
         pgstat_begin_changecount_write(&shmem->changecount);
