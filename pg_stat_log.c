@@ -286,64 +286,6 @@ pg_stat_log_header_is_valid(const PgStatLog *s)
 }
 
 /*
- * pg_stat_log_block_is_valid — validate a persisted stats block
- *
- * The block is restored with a raw read, so check the header before using
- * max_entries to locate the payload, then verify that every chain index
- * points at a live slot.
- */
-static bool
-pg_stat_log_block_is_valid(PgStatLog *s)
-{
-    PgStatLogSlot *entries;
-    int32         *heads;
-
-    if (!pg_stat_log_header_is_valid(s))
-        return false;
-
-    entries = pg_stat_log_entries(s);
-    heads   = pg_stat_log_heads(s);
-
-    for (int i = 0; i < s->max_entries; i++)
-    {
-        if (heads[i] < -1 || heads[i] >= s->num_entries)
-            return false;
-    }
-
-    for (int i = 0; i < s->num_entries; i++)
-    {
-        if (entries[i].next < -1 || entries[i].next >= s->num_entries)
-            return false;
-    }
-
-    return true;
-}
-
-/*
- * pg_stat_log_validate_persisted — validate the restored block consistently
- *
- * Use the changecount protocol so a concurrent insert or reset cannot make a
- * healthy table look corrupt.  Logging is left to the caller: a log message
- * raised here could re-enter pg_stat_log_count() and write the changecount
- * while this read is in progress.
- */
-static bool
-pg_stat_log_validate_persisted(PgStatLogShared *shmem)
-{
-    PgStatLog *s = pg_stat_log_get_stats(shmem);
-    uint32     cc_before;
-    bool       valid;
-
-    do
-    {
-        cc_before = pgstat_begin_changecount_read(&shmem->changecount);
-        valid     = pg_stat_log_block_is_valid(s);
-    } while (!pgstat_end_changecount_read(&shmem->changecount, cc_before));
-
-    return valid;
-}
-
-/*
  * Errcode name lookup
  */
 static int
@@ -497,36 +439,50 @@ pg_stat_log_reset_state(PgStatLogShared *shmem, TimestampTz ts)
 /*
  * init_backend_cb — per-backend initialization
  *
- * Runs in every backend after the stats file has been loaded by the
- * startup process. The block is restored with a raw read, so validate its
- * header and chain indices before any lookup can use them. A failed load
- * goes through reset_all_cb instead, which rebuilds the block.
+ * Runs in every process that attaches to the stats system, including the
+ * startup process before it restores the stats file. Processes started
+ * after the restore discard a block whose header does not match this build
+ * here; in those started before it, pg_stat_log_count() does.
  */
 static void
 pg_stat_log_init_backend_cb(void)
 {
     PgStatLogShared *shmem;
+    PgStatLog       *s;
+    uint32           magic;
+    uint32           layout_version;
+    int              max_entries;
+    int              num_entries;
+    bool             valid;
 
     shmem = (PgStatLogShared *) pgstat_get_custom_shmem_data(PGSTAT_KIND_LOG);
+    s     = pg_stat_log_get_stats(shmem);
 
-    if (!pg_stat_log_validate_persisted(shmem))
-    {
-        PgStatLog *s = pg_stat_log_get_stats(shmem);
+    LWLockAcquire(&shmem->lock, LW_EXCLUSIVE);
 
+    magic          = s->magic;
+    layout_version = s->layout_version;
+    max_entries    = s->max_entries;
+    num_entries    = s->num_entries;
+
+    valid = pg_stat_log_header_is_valid(s);
+    if (!valid)
+        pg_stat_log_reset_state(shmem, GetCurrentTimestamp());
+
+    LWLockRelease(&shmem->lock);
+
+    /*
+     * Log only now: counting this message takes the lock, and must see the
+     * rebuilt block.
+     */
+    if (!valid)
         elog(LOG,
              "pg_stat_log: discarding persisted stats "
              "(magic 0x%x, layout %u, max_entries %d, num_entries %d)",
-             s->magic,
-             s->layout_version,
-             s->max_entries,
-             s->num_entries);
-
-        LWLockAcquire(&shmem->lock, LW_EXCLUSIVE);
-
-        pg_stat_log_reset_state(shmem, GetCurrentTimestamp());
-
-        LWLockRelease(&shmem->lock);
-    }
+             magic,
+             layout_version,
+             max_entries,
+             num_entries);
 }
 
 /*
