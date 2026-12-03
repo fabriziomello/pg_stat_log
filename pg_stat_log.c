@@ -110,8 +110,10 @@ typedef struct PgStatLogKey
 
 /*
  * Identifies the persisted PgStatLog layout.  Bump the version whenever the
- * block or its slot layout changes; max_entries only catches changes to the
- * block length.
+ * block or its slot layout changes, or pg_stat_log_hash_key() does: the
+ * bucket chains are persisted with the slots, so restored entries would sit
+ * in the wrong buckets.  max_entries only catches changes to the block
+ * length.
  */
 #define PGSTAT_LOG_LAYOUT_MAGIC   0x50534C47 /* "PSLG" */
 #define PGSTAT_LOG_LAYOUT_VERSION 1
@@ -324,7 +326,8 @@ pg_stat_log_errcode_name(int sqlerrcode)
 
 /*
  * Hash function for slot lookup — combines all key fields into a uint32
- * used to pick a chain bucket (hash % max_entries).
+ * used to pick a chain bucket (hash % max_entries).  Part of the persisted
+ * layout: see PGSTAT_LOG_LAYOUT_VERSION.
  */
 static inline uint32
 pg_stat_log_hash_key(const PgStatLogKey *key)
