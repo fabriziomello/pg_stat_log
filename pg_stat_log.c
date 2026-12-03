@@ -887,6 +887,40 @@ PG_FUNCTION_INFO_V1(pg_stat_log_data);
 PG_FUNCTION_INFO_V1(pg_stat_log_data_0_3);
 
 /*
+ * Column helpers for pg_stat_log_data_internal(). Each appends one value to
+ * the row under construction, marking the column NULL when needed.
+ */
+static inline void
+pg_stat_log_put_text(Datum *values, bool *nulls, int *col, const char *value)
+{
+    if (value != NULL)
+        values[*col] = CStringGetTextDatum(value);
+    else
+        nulls[*col] = true;
+    (*col)++;
+}
+
+static inline void
+pg_stat_log_put_oid(Datum *values, bool *nulls, int *col, Oid value)
+{
+    if (OidIsValid(value))
+        values[*col] = ObjectIdGetDatum(value);
+    else
+        nulls[*col] = true;
+    (*col)++;
+}
+
+static inline void
+pg_stat_log_put_int64(Datum *values, bool *nulls, int *col, int64 value, bool isnull)
+{
+    if (!isnull)
+        values[*col] = Int64GetDatum(value);
+    else
+        nulls[*col] = true;
+    (*col)++;
+}
+
+/*
  * pg_stat_log_data_internal
  *		Return all tracked log statistics as a set of rows, with the columns
  *		of the given extension version.
@@ -918,43 +952,20 @@ pg_stat_log_data_internal(FunctionCallInfo fcinfo, PgStatLogApiVersion api_versi
         bool           nulls[PGSTAT_LOG_DATA_COLS] = {0};
         int            col                         = 0;
         PgStatLogSlot *slot                        = &entries[i];
-        const char    *errname;
 
         if (slot->count <= 0)
             continue;
 
-        values[col++] = CStringGetTextDatum(GetBackendTypeDesc(slot->backend_type));
-
-        if (OidIsValid(slot->dboid))
-            values[col] = ObjectIdGetDatum(slot->dboid);
-        else
-            nulls[col] = true;
-        col++;
-
-        if (OidIsValid(slot->userid))
-            values[col] = ObjectIdGetDatum(slot->userid);
-        else
-            nulls[col] = true;
-        col++;
+        pg_stat_log_put_text(values, nulls, &col, GetBackendTypeDesc(slot->backend_type));
+        pg_stat_log_put_oid(values, nulls, &col, slot->dboid);
+        pg_stat_log_put_oid(values, nulls, &col, slot->userid);
 
         if (api_version >= PGSTAT_LOG_V0_3)
-        {
-            if (slot->queryid != 0)
-                values[col] = Int64GetDatum(slot->queryid);
-            else
-                nulls[col] = true;
-            col++;
-        }
+            pg_stat_log_put_int64(values, nulls, &col, slot->queryid, slot->queryid == 0);
 
-        values[col++] = CStringGetTextDatum(error_severity(slot->elevel));
-        values[col++] = CStringGetTextDatum(unpack_sql_state(slot->sqlerrcode));
-
-        errname = pg_stat_log_errcode_name(slot->sqlerrcode);
-        if (errname)
-            values[col] = CStringGetTextDatum(errname);
-        else
-            nulls[col] = true;
-        col++;
+        pg_stat_log_put_text(values, nulls, &col, error_severity(slot->elevel));
+        pg_stat_log_put_text(values, nulls, &col, unpack_sql_state(slot->sqlerrcode));
+        pg_stat_log_put_text(values, nulls, &col, pg_stat_log_errcode_name(slot->sqlerrcode));
 
         values[col++] = Int64GetDatum(slot->count);
 
