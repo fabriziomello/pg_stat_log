@@ -71,7 +71,6 @@ print $outfh "{\n";
 print $outfh "\tint\t\t\tsqlerrcode;\n";
 print $outfh "\tconst char *name;\n";
 print $outfh "} PgStatLogErrCode;\n\n";
-print $outfh "#define PGSTAT_LOG_NUM_ERRCODES " . scalar(@entries) . "\n\n";
 print $outfh "static const PgStatLogErrCode pg_stat_log_errcodes[] = {\n";
 
 foreach my $entry (@entries)
@@ -79,7 +78,6 @@ foreach my $entry (@entries)
 	print $outfh "\t{$entry->[1], \"$entry->[2]\"},\n";
 }
 
-print $outfh "\t{0, NULL}\n";
 print $outfh "};\n";
 
 close $errcodes;
