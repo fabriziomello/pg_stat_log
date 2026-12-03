@@ -262,14 +262,23 @@ pg_stat_log_hash_key(BackendType backend_type, Oid dboid, Oid userid, int elevel
 }
 
 /*
- * PgStat_KindInfo — filled dynamically in _PG_init
+ * PgStat_KindInfo — callbacks and name are set statically; the size fields
+ * are filled in dynamically by _PG_init.
  */
 static void pg_stat_log_init_backend_cb(void);
 static void pg_stat_log_init_shmem_cb(void *stats);
 static void pg_stat_log_reset_all_cb(TimestampTz ts);
 static void pg_stat_log_snapshot_cb(void);
 
-static PgStat_KindInfo log_stats_kind;
+static PgStat_KindInfo log_stats_kind = {
+    .name            = PGSTAT_LOG_MODULE_NAME,
+    .fixed_amount    = true,
+    .write_to_file   = true,
+    .init_backend_cb = pg_stat_log_init_backend_cb,
+    .init_shmem_cb   = pg_stat_log_init_shmem_cb,
+    .reset_all_cb    = pg_stat_log_reset_all_cb,
+    .snapshot_cb     = pg_stat_log_snapshot_cb,
+};
 
 /*
  * pg_stat_log_reset_state — empty the stats block and reset its metadata
@@ -783,23 +792,10 @@ _PG_init(void)
 
     shared_size = offsetof(PgStatLogShared, data) + stats_block_size;
 
-    /* Fill in the KindInfo struct — use memcpy because .name is const */
-    {
-        PgStat_KindInfo tmp = {
-            .name            = PGSTAT_LOG_MODULE_NAME,
-            .fixed_amount    = true,
-            .write_to_file   = true,
-            .shared_size     = shared_size,
-            .shared_data_off = offsetof(PgStatLogShared, data),
-            .shared_data_len = stats_block_size,
-            .init_backend_cb = pg_stat_log_init_backend_cb,
-            .init_shmem_cb   = pg_stat_log_init_shmem_cb,
-            .reset_all_cb    = pg_stat_log_reset_all_cb,
-            .snapshot_cb     = pg_stat_log_snapshot_cb,
-        };
-
-        memcpy(&log_stats_kind, &tmp, sizeof(PgStat_KindInfo));
-    }
+    /* Fill in the runtime fields; the callbacks and name are set statically */
+    log_stats_kind.shared_size     = shared_size;
+    log_stats_kind.shared_data_off = offsetof(PgStatLogShared, data);
+    log_stats_kind.shared_data_len = stats_block_size;
 
     pgstat_register_kind(PGSTAT_KIND_LOG, &log_stats_kind);
 
