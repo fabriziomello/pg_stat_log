@@ -94,6 +94,21 @@ typedef struct PgStatLogSlot
 } PgStatLogSlot;
 
 /*
+ * Logical key for a stats slot. Passing one value keeps the hash, the slot
+ * comparison, and the callers from repeating the same six fields; the slot
+ * layout itself is persisted verbatim in the stats block and is unchanged.
+ */
+typedef struct PgStatLogKey
+{
+    BackendType backend_type;
+    Oid         dboid;
+    Oid         userid;
+    int         elevel;
+    int         sqlerrcode;
+    int64       queryid;
+} PgStatLogKey;
+
+/*
  * Stats data block. Variable-length: a header followed by a payload laid out
  * as (entries first to keep 8-byte alignment without padding):
  *
@@ -261,18 +276,50 @@ pg_stat_log_errcode_name(int sqlerrcode)
  * used to pick a chain bucket (hash % max_entries).
  */
 static inline uint32
-pg_stat_log_hash_key(BackendType backend_type, Oid dboid, Oid userid, int elevel, int sqlerrcode,
-                     int64 queryid)
+pg_stat_log_hash_key(const PgStatLogKey *key)
 {
     uint32 h;
 
-    h = murmurhash32((uint32) backend_type);
-    h = hash_combine(h, murmurhash32((uint32) dboid));
-    h = hash_combine(h, murmurhash32((uint32) userid));
-    h = hash_combine(h, murmurhash32((uint32) elevel));
-    h = hash_combine(h, murmurhash32((uint32) sqlerrcode));
-    h = hash_combine(h, (uint32) murmurhash64((uint64) queryid));
+    h = murmurhash32((uint32) key->backend_type);
+    h = hash_combine(h, murmurhash32((uint32) key->dboid));
+    h = hash_combine(h, murmurhash32((uint32) key->userid));
+    h = hash_combine(h, murmurhash32((uint32) key->elevel));
+    h = hash_combine(h, murmurhash32((uint32) key->sqlerrcode));
+    h = hash_combine(h, (uint32) murmurhash64((uint64) key->queryid));
     return h;
+}
+
+/*
+ * pg_stat_log_slot_matches — does a slot hold the given key?
+ */
+static inline bool
+pg_stat_log_slot_matches(const PgStatLogSlot *slot, const PgStatLogKey *key)
+{
+    return slot->backend_type == key->backend_type && slot->dboid == key->dboid &&
+           slot->userid == key->userid && slot->elevel == key->elevel &&
+           slot->sqlerrcode == key->sqlerrcode && slot->queryid == key->queryid;
+}
+
+/*
+ * pg_stat_log_find_slot — find the slot for a key in a bucket chain
+ *
+ * Returns NULL when the key is not present.
+ */
+static PgStatLogSlot *
+pg_stat_log_find_slot(PgStatLog *s, uint32 bucket, const PgStatLogKey *key)
+{
+    PgStatLogSlot *entries = pg_stat_log_entries(s);
+    int32          idx     = pg_stat_log_heads(s)[bucket];
+
+    for (; idx != -1; idx = entries[idx].next)
+    {
+        PgStatLogSlot *slot = &entries[idx];
+
+        if (pg_stat_log_slot_matches(slot, key))
+            return slot;
+    }
+
+    return NULL;
 }
 
 /*
@@ -451,69 +498,51 @@ pg_stat_log_snapshot_cb(void)
  * insert, and drop, even when the table is full.
  */
 static void
-pg_stat_log_count(BackendType backend_type, Oid dboid, Oid userid, int elevel, int sqlerrcode,
-                  int64 queryid)
+pg_stat_log_count(const PgStatLogKey *key)
 {
     PgStatLogShared *shmem;
     PgStatLog       *s;
-    PgStatLogSlot   *entries;
+    PgStatLogSlot   *slot;
     int32           *heads;
-    uint32           hash;
     uint32           bucket;
-    int32            idx;
-    bool             found;
 
     shmem = (PgStatLogShared *) pgstat_get_custom_shmem_data(PGSTAT_KIND_LOG);
 
     LWLockAcquire(&shmem->lock, LW_EXCLUSIVE);
 
-    s       = pg_stat_log_get_stats(shmem);
-    entries = pg_stat_log_entries(s);
-    heads   = pg_stat_log_heads(s);
+    s      = pg_stat_log_get_stats(shmem);
+    bucket = pg_stat_log_hash_key(key) % s->max_entries;
 
-    hash   = pg_stat_log_hash_key(backend_type, dboid, userid, elevel, sqlerrcode, queryid);
-    bucket = hash % s->max_entries;
-
-    found = false;
-    for (idx = heads[bucket]; idx != -1; idx = entries[idx].next)
+    slot = pg_stat_log_find_slot(s, bucket, key);
+    if (slot != NULL)
     {
-        PgStatLogSlot *slot = &entries[idx];
-
-        if (slot->backend_type == backend_type && slot->dboid == dboid && slot->userid == userid &&
-            slot->elevel == elevel && slot->sqlerrcode == sqlerrcode && slot->queryid == queryid)
-        {
-            pgstat_begin_changecount_write(&shmem->changecount);
-            slot->count++;
-            pgstat_end_changecount_write(&shmem->changecount);
-            found = true;
-            break;
-        }
+        pgstat_begin_changecount_write(&shmem->changecount);
+        slot->count++;
+        pgstat_end_changecount_write(&shmem->changecount);
     }
-
-    if (!found)
+    else if (s->num_entries < s->max_entries)
     {
-        if (s->num_entries < s->max_entries)
-        {
-            int32          newidx = s->num_entries;
-            PgStatLogSlot *slot   = &entries[newidx];
+        int32          newidx  = s->num_entries;
+        PgStatLogSlot *newslot = &pg_stat_log_entries(s)[newidx];
 
-            pgstat_begin_changecount_write(&shmem->changecount);
-            slot->backend_type = backend_type;
-            slot->dboid        = dboid;
-            slot->userid       = userid;
-            slot->elevel       = elevel;
-            slot->sqlerrcode   = sqlerrcode;
-            slot->queryid      = queryid;
-            slot->count        = 1;
-            slot->next         = heads[bucket];
-            heads[bucket]      = newidx;
-            s->num_entries++;
-            pgstat_end_changecount_write(&shmem->changecount);
-        }
-        else
-        {
-            shmem->n_dropped++;
-        }
+        heads = pg_stat_log_heads(s);
+
+        pgstat_begin_changecount_write(&shmem->changecount);
+        newslot->backend_type = key->backend_type;
+        newslot->dboid        = key->dboid;
+        newslot->userid       = key->userid;
+        newslot->elevel       = key->elevel;
+        newslot->sqlerrcode   = key->sqlerrcode;
+        newslot->queryid      = key->queryid;
+        newslot->count        = 1;
+        newslot->next         = heads[bucket];
+        heads[bucket]         = newidx;
+        s->num_entries++;
+        pgstat_end_changecount_write(&shmem->changecount);
+    }
+    else
+    {
+        shmem->n_dropped++;
     }
 
     LWLockRelease(&shmem->lock);
@@ -565,6 +594,7 @@ pg_stat_log_record_message(ErrorData *edata)
     Oid                     userid;
     int                     sec_context;
     int64                   queryid = 0;
+    PgStatLogKey            key;
 
     if (pg_stat_log_classify_lifecycle(edata, &event))
     {
@@ -577,12 +607,15 @@ pg_stat_log_record_message(ErrorData *edata)
         queryid = pgstat_get_my_query_id();
 
     GetUserIdAndSecContext(&userid, &sec_context);
-    pg_stat_log_count(MyBackendType,
-                      MyDatabaseId,
-                      userid,
-                      edata->elevel,
-                      edata->sqlerrcode,
-                      queryid);
+
+    key.backend_type = MyBackendType;
+    key.dboid        = MyDatabaseId;
+    key.userid       = userid;
+    key.elevel       = edata->elevel;
+    key.sqlerrcode   = edata->sqlerrcode;
+    key.queryid      = queryid;
+
+    pg_stat_log_count(&key);
 }
 
 /*
@@ -614,6 +647,15 @@ pg_stat_log_log_reaches_server(void)
 static void
 pg_stat_log_disconnect_cb(int code, Datum arg)
 {
+    PgStatLogKey key = {
+        .backend_type = MyBackendType,
+        .dboid        = MyDatabaseId,
+        .userid       = MyProc->roleId,
+        .elevel       = LOG,
+        .sqlerrcode   = PGSTAT_LOG_ERRCODE_DISCONNECTION,
+        .queryid      = 0,
+    };
+
     /* PostgresMain installs log_disconnections only after InitPostgres() */
     if (!IsNormalProcessingMode())
         return;
@@ -622,12 +664,7 @@ pg_stat_log_disconnect_cb(int code, Datum arg)
         return;
 
     /* The record is written after MyBEEntry is cleared, so its %Q is 0 */
-    pg_stat_log_count(MyBackendType,
-                      MyDatabaseId,
-                      MyProc->roleId,
-                      LOG,
-                      PGSTAT_LOG_ERRCODE_DISCONNECTION,
-                      0);
+    pg_stat_log_count(&key);
 }
 
 /*
@@ -651,15 +688,21 @@ pg_stat_log_startup_xact_cb(XactEvent event, void *arg)
     if (!IsExternalConnectionBackend(MyBackendType))
         return;
 
-    for (int i = 0; i < PGSTAT_LOG_NUM_EVENTS; i++)
     {
-        for (; pending_connection_events[i] > 0; pending_connection_events[i]--)
-            pg_stat_log_count(MyBackendType,
-                              MyDatabaseId,
-                              MyProc->roleId,
-                              LOG,
-                              pg_stat_log_lifecycle_codes[i].sqlerrcode,
-                              0);
+        PgStatLogKey key = {
+            .backend_type = MyBackendType,
+            .dboid        = MyDatabaseId,
+            .userid       = MyProc->roleId,
+            .elevel       = LOG,
+            .queryid      = 0,
+        };
+
+        for (int i = 0; i < PGSTAT_LOG_NUM_EVENTS; i++)
+        {
+            key.sqlerrcode = pg_stat_log_lifecycle_codes[i].sqlerrcode;
+            for (; pending_connection_events[i] > 0; pending_connection_events[i]--)
+                pg_stat_log_count(&key);
+        }
     }
 
     /*
