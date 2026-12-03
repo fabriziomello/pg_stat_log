@@ -65,6 +65,19 @@ Restart the server and create the extension:
 CREATE EXTENSION pg_stat_log;
 ```
 
+## Upgrading from 0.3
+
+The persisted statistics block now starts with a layout identifier. The
+extension's SQL version stays 0.3, so no `ALTER EXTENSION` is needed: install
+the new version and restart the server.
+
+- **The first start with the new library discards all cumulative
+  statistics**, not only pg_stat_log's. The identifier makes the block
+  longer, so PostgreSQL cannot read the statistics file written with 0.3: it
+  logs a `could not read ...` warning and `corrupted statistics file`, and
+  starts over with every cumulative statistic reset. Later clean restarts
+  keep statistics as usual.
+
 ## Upgrading from 0.1 or 0.2
 
 Version 0.3 adds the `query_id` column and counts
@@ -90,6 +103,17 @@ ALTER EXTENSION pg_stat_log UPDATE;
   function.** Drop your own views that depend on them before the update and
   create them again afterwards. Privileges you granted on them must be granted
   again; the default grants to `pg_read_all_stats` are restored.
+
+## Downgrading
+
+Stop the server and remove `pg_stat/pgstat.stat` from the data directory
+before you start it with an older library. An older library cannot read the
+statistics file a newer one writes. 0.3 checks the block it restores only
+when a process starts, after its startup process has already counted the
+warning PostgreSQL logs about that file: with the default settings, the
+startup process crashes, and the server does not start until the file is
+removed. Removing it discards all cumulative statistics, which the older
+library could not have read anyway.
 
 ## Configuration
 
