@@ -398,4 +398,40 @@ $num_entries = $node->safe_psql('postgres', q(
 ));
 is($num_entries, "0", "server starts and discards stats with the untagged layout");
 
+# ---------------------------------------------------------------
+# Test 10: A bucket chain that loops back is discarded when walked
+# ---------------------------------------------------------------
+
+# Every slot links to an older one, so the walk stops at a link that does
+# not. Without that, a restored chain that loops back would never end.
+$node->safe_psql('postgres', q(SELECT pg_stat_log_reset()));
+$node->safe_psql('postgres', q{
+	DO $$ BEGIN RAISE WARNING 'before the loop' USING ERRCODE = 'Z0001'; END $$;
+});
+$node->stop;
+
+$statdata = read_stats_file($statfile);
+$pos = find_log_block($statdata, $max_entries);
+BAIL_OUT("could not locate the pg_stat_log block in $statfile") if $pos < 0;
+
+# Point every bucket at slot 0, and slot 0 at itself. The header takes 16
+# bytes and each slot 40, starting with its next link.
+my $entries_pos = $pos + 16;
+substr($statdata, $entries_pos, 4) = pack('l', 0);
+substr($statdata, $entries_pos + 40 * $max_entries, 4 * $max_entries) =
+  pack('l', 0) x $max_entries;
+write_stats_file($statfile, $statdata);
+
+$node->start;
+
+# A walk that never ends would hang here, so do not wait for it forever.
+$node->safe_psql('postgres', q{
+	DO $$ BEGIN RAISE WARNING 'after the loop' USING ERRCODE = 'Z0002'; END $$;
+}, timeout => $PostgreSQL::Test::Utils::timeout_default);
+$result = $node->safe_psql('postgres', q(
+	SELECT string_agg(sqlerrcode || ':' || count, ',' ORDER BY sqlerrcode)
+	FROM pg_stat_log_data() WHERE sqlerrcode LIKE 'Z%'
+));
+is($result, "Z0002:1", "looping bucket chain is discarded when a message walks it");
+
 done_testing();
