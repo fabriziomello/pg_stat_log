@@ -272,6 +272,65 @@ StaticAssertDecl(sizeof(PgStatLogSlot) % sizeof(int64) == 0,
                  "entries must keep the heads array aligned");
 
 /*
+ * pg_stat_log_block_is_valid — validate a persisted stats block
+ *
+ * The block is restored with a raw read, so check the header before using
+ * max_entries to locate the payload, then verify that every chain index
+ * points at a live slot.
+ */
+static bool
+pg_stat_log_block_is_valid(PgStatLog *s)
+{
+    PgStatLogSlot *entries;
+    int32         *heads;
+
+    if (s->magic != PGSTAT_LOG_LAYOUT_MAGIC || s->layout_version != PGSTAT_LOG_LAYOUT_VERSION ||
+        s->max_entries != pg_stat_log_max || s->num_entries < 0 || s->num_entries > s->max_entries)
+        return false;
+
+    entries = pg_stat_log_entries(s);
+    heads   = pg_stat_log_heads(s);
+
+    for (int i = 0; i < s->max_entries; i++)
+    {
+        if (heads[i] < -1 || heads[i] >= s->num_entries)
+            return false;
+    }
+
+    for (int i = 0; i < s->num_entries; i++)
+    {
+        if (entries[i].next < -1 || entries[i].next >= s->num_entries)
+            return false;
+    }
+
+    return true;
+}
+
+/*
+ * pg_stat_log_validate_persisted — validate the restored block consistently
+ *
+ * Use the changecount protocol so a concurrent insert or reset cannot make a
+ * healthy table look corrupt.  Logging is left to the caller: a log message
+ * raised here could re-enter pg_stat_log_count() and write the changecount
+ * while this read is in progress.
+ */
+static bool
+pg_stat_log_validate_persisted(PgStatLogShared *shmem)
+{
+    PgStatLog *s = pg_stat_log_get_stats(shmem);
+    uint32     cc_before;
+    bool       valid;
+
+    do
+    {
+        cc_before = pgstat_begin_changecount_read(&shmem->changecount);
+        valid     = pg_stat_log_block_is_valid(s);
+    } while (!pgstat_end_changecount_read(&shmem->changecount, cc_before));
+
+    return valid;
+}
+
+/*
  * Errcode name lookup
  */
 static int
@@ -412,28 +471,28 @@ pg_stat_log_reset_state(PgStatLogShared *shmem, TimestampTz ts)
  * init_backend_cb — per-backend initialization
  *
  * Runs in every backend after the stats file has been loaded by the
- * startup process. Validates that persisted max_entries matches the
- * current GUC. A changed pg_stat_log.max_entries changes the length of the
- * persisted block, so PostgreSQL cannot parse the stats file, discards it
- * and calls reset_all_cb, which rebuilds the block. This check is a safety
- * net against a restored block with a stale layout.
+ * startup process. The block is restored with a raw read, so validate its
+ * header and chain indices before any lookup can use them. A failed load
+ * goes through reset_all_cb instead, which rebuilds the block.
  */
 static void
 pg_stat_log_init_backend_cb(void)
 {
     PgStatLogShared *shmem;
-    PgStatLog       *s;
 
     shmem = (PgStatLogShared *) pgstat_get_custom_shmem_data(PGSTAT_KIND_LOG);
-    s     = pg_stat_log_get_stats(shmem);
 
-    if (s->max_entries != pg_stat_log_max)
+    if (!pg_stat_log_validate_persisted(shmem))
     {
+        PgStatLog *s = pg_stat_log_get_stats(shmem);
+
         elog(LOG,
              "pg_stat_log: discarding persisted stats "
-             "(max_entries changed from %d to %d)",
+             "(magic 0x%x, layout %u, max_entries %d, num_entries %d)",
+             s->magic,
+             s->layout_version,
              s->max_entries,
-             pg_stat_log_max);
+             s->num_entries);
 
         LWLockAcquire(&shmem->lock, LW_EXCLUSIVE);
 
