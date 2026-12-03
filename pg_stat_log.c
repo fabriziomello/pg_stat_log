@@ -272,6 +272,29 @@ static void pg_stat_log_snapshot_cb(void);
 static PgStat_KindInfo log_stats_kind;
 
 /*
+ * pg_stat_log_reset_state — empty the stats block and reset its metadata
+ *
+ * Caller must hold shmem->lock in LW_EXCLUSIVE mode. Does not log, so it is
+ * safe to call from paths that may already be inside emit_log_hook.
+ */
+static void
+pg_stat_log_reset_state(PgStatLogShared *shmem, TimestampTz ts)
+{
+    PgStatLog *s = pg_stat_log_get_stats(shmem);
+
+    Assert(LWLockHeldByMeInMode(&shmem->lock, LW_EXCLUSIVE));
+
+    pgstat_begin_changecount_write(&shmem->changecount);
+    s->max_entries = pg_stat_log_max;
+    s->num_entries = 0;
+    memset(pg_stat_log_heads(s), 0xFF, sizeof(int32) * (Size) s->max_entries);
+    pgstat_end_changecount_write(&shmem->changecount);
+
+    shmem->stat_reset_timestamp = ts;
+    shmem->n_dropped            = 0;
+}
+
+/*
  * init_backend_cb — per-backend initialization
  *
  * Runs in every backend after the stats file has been loaded by the
@@ -300,14 +323,7 @@ pg_stat_log_init_backend_cb(void)
 
         LWLockAcquire(&shmem->lock, LW_EXCLUSIVE);
 
-        pgstat_begin_changecount_write(&shmem->changecount);
-        s->max_entries = pg_stat_log_max;
-        s->num_entries = 0;
-        memset(pg_stat_log_heads(s), 0xFF, sizeof(int32) * (Size) s->max_entries);
-        pgstat_end_changecount_write(&shmem->changecount);
-
-        shmem->stat_reset_timestamp = GetCurrentTimestamp();
-        shmem->n_dropped            = 0;
+        pg_stat_log_reset_state(shmem, GetCurrentTimestamp());
 
         LWLockRelease(&shmem->lock);
     }
@@ -324,20 +340,16 @@ static void
 pg_stat_log_init_shmem_cb(void *stats)
 {
     PgStatLogShared *shmem = (PgStatLogShared *) stats;
-    PgStatLog       *s;
 
 #if PG_VERSION_NUM < 190000
     LWLockInitialize(&shmem->lock, LWLockNewTrancheId());
 #else
     LWLockInitialize(&shmem->lock, LWLockNewTrancheId(PGSTAT_LOG_TRANCHE_NAME));
 #endif
-    shmem->stat_reset_timestamp = GetCurrentTimestamp();
-    shmem->n_dropped            = 0;
 
-    s              = pg_stat_log_get_stats(shmem);
-    s->max_entries = pg_stat_log_max;
-    s->num_entries = 0;
-    memset(pg_stat_log_heads(s), 0xFF, sizeof(int32) * (Size) s->max_entries);
+    LWLockAcquire(&shmem->lock, LW_EXCLUSIVE);
+    pg_stat_log_reset_state(shmem, GetCurrentTimestamp());
+    LWLockRelease(&shmem->lock);
 }
 
 /*
@@ -373,10 +385,8 @@ static void
 pg_stat_log_reset_all_cb(TimestampTz ts)
 {
     PgStatLogShared *shmem;
-    PgStatLog       *s;
 
     shmem = (PgStatLogShared *) pgstat_get_custom_shmem_data(PGSTAT_KIND_LOG);
-    s     = pg_stat_log_get_stats(shmem);
 
     LWLockAcquire(&shmem->lock, LW_EXCLUSIVE);
 
@@ -384,14 +394,7 @@ pg_stat_log_reset_all_cb(TimestampTz ts)
      * After a stats file fails to load, the header holds whatever was read
      * from the file, so size the block from the GUC instead.
      */
-    pgstat_begin_changecount_write(&shmem->changecount);
-    s->max_entries = pg_stat_log_max;
-    s->num_entries = 0;
-    memset(pg_stat_log_heads(s), 0xFF, sizeof(int32) * (Size) s->max_entries);
-    pgstat_end_changecount_write(&shmem->changecount);
-
-    shmem->stat_reset_timestamp = ts;
-    shmem->n_dropped            = 0;
+    pg_stat_log_reset_state(shmem, ts);
 
     LWLockRelease(&shmem->lock);
 }
