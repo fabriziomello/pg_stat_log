@@ -200,6 +200,15 @@ static int  pg_stat_log_max              = PGSTAT_LOG_MAX_DEFAULT;
 static bool pg_stat_log_compute_query_id = false;
 
 /*
+ * pg_stat_log_tracks_level — is this severity collected?
+ */
+static inline bool
+pg_stat_log_tracks_level(int elevel)
+{
+    return pg_stat_log_enabled && elevel >= pg_stat_log_min_elevel;
+}
+
+/*
  * Computed sizes (set in _PG_init based on pg_stat_log.max_entries)
  */
 static Size stats_block_size; /* one PgStatLog block */
@@ -660,7 +669,7 @@ pg_stat_log_disconnect_cb(int code, Datum arg)
     if (!IsNormalProcessingMode())
         return;
 
-    if (!pg_stat_log_enabled || LOG < pg_stat_log_min_elevel || !pg_stat_log_log_reaches_server())
+    if (!pg_stat_log_tracks_level(LOG) || !pg_stat_log_log_reaches_server())
         return;
 
     /* The record is written after MyBEEntry is cleared, so its %Q is 0 */
@@ -738,7 +747,7 @@ pg_stat_log_emit_hook(ErrorData *edata)
         if (prev_emit_log_hook)
             prev_emit_log_hook(edata);
 
-        if (pg_stat_log_enabled && edata->elevel >= pg_stat_log_min_elevel)
+        if (pg_stat_log_tracks_level(edata->elevel))
             pg_stat_log_record_message(edata);
     }
     PG_FINALLY();
