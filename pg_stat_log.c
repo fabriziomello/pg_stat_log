@@ -291,7 +291,7 @@ pg_stat_log_errcode_name(int sqlerrcode)
 
     found = bsearch(&key,
                     pg_stat_log_errcodes,
-                    PGSTAT_LOG_NUM_ERRCODES,
+                    lengthof(pg_stat_log_errcodes),
                     sizeof(PgStatLogErrCode),
                     pg_stat_log_errcode_cmp);
 
