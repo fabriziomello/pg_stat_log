@@ -272,6 +272,20 @@ StaticAssertDecl(sizeof(PgStatLogSlot) % sizeof(int64) == 0,
                  "entries must keep the heads array aligned");
 
 /*
+ * pg_stat_log_header_is_valid — can the header of the stats block be used?
+ *
+ * The block is restored from the stats file with a raw read, so its header
+ * must match this build before max_entries is used to locate the payload.
+ */
+static inline bool
+pg_stat_log_header_is_valid(const PgStatLog *s)
+{
+    return s->magic == PGSTAT_LOG_LAYOUT_MAGIC && s->layout_version == PGSTAT_LOG_LAYOUT_VERSION &&
+           s->max_entries == pg_stat_log_max && s->num_entries >= 0 &&
+           s->num_entries <= s->max_entries;
+}
+
+/*
  * pg_stat_log_block_is_valid — validate a persisted stats block
  *
  * The block is restored with a raw read, so check the header before using
@@ -284,8 +298,7 @@ pg_stat_log_block_is_valid(PgStatLog *s)
     PgStatLogSlot *entries;
     int32         *heads;
 
-    if (s->magic != PGSTAT_LOG_LAYOUT_MAGIC || s->layout_version != PGSTAT_LOG_LAYOUT_VERSION ||
-        s->max_entries != pg_stat_log_max || s->num_entries < 0 || s->num_entries > s->max_entries)
+    if (!pg_stat_log_header_is_valid(s))
         return false;
 
     entries = pg_stat_log_entries(s);
@@ -608,7 +621,15 @@ pg_stat_log_count(const PgStatLogKey *key)
 
     LWLockAcquire(&shmem->lock, LW_EXCLUSIVE);
 
-    s      = pg_stat_log_get_stats(shmem);
+    s = pg_stat_log_get_stats(shmem);
+
+    /*
+     * PostgreSQL logs a WARNING about a stats file it cannot parse before it
+     * resets the block, so this can run on whatever the file held.
+     */
+    if (!pg_stat_log_header_is_valid(s))
+        pg_stat_log_reset_state(shmem, GetCurrentTimestamp());
+
     bucket = pg_stat_log_hash_key(key) % s->max_entries;
 
     slot = pg_stat_log_find_slot(s, bucket, key);

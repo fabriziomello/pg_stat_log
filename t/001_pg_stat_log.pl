@@ -371,4 +371,31 @@ is($num_entries, "0", "persisted stats discarded after header corruption");
 ok($node->log_contains(qr/pg_stat_log: discarding persisted stats/, $log_offset_corrupt),
 	"corrupt persisted block is reported as discarded");
 
+# ---------------------------------------------------------------
+# Test 9: Stats file written with the block layout before the tag
+# ---------------------------------------------------------------
+
+# Without the magic and the layout version the block is 8 bytes shorter, as
+# in a stats file written by 0.3. PostgreSQL cannot parse such a file and
+# logs a WARNING before it resets the stats, while the block still holds the
+# misaligned header read from the file. Counting that WARNING must not use it.
+$node->safe_psql('postgres', q{
+	DO $$ BEGIN RAISE WARNING 'before the layout change'; END $$;
+});
+$node->stop;
+
+$statdata = read_stats_file($statfile);
+$pos = find_log_block($statdata, $max_entries);
+BAIL_OUT("could not locate the pg_stat_log block in $statfile") if $pos < 0;
+
+substr($statdata, $pos, 8) = '';
+write_stats_file($statfile, $statdata);
+
+$node->start;
+
+$num_entries = $node->safe_psql('postgres', q(
+	SELECT num_entries FROM pg_stat_log_info()
+));
+is($num_entries, "0", "server starts and discards stats with the untagged layout");
+
 done_testing();
