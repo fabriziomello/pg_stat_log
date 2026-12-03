@@ -569,7 +569,7 @@ pg_stat_log_classify_lifecycle(const ErrorData *edata, PgStatLogLifecycleEvent *
         edata->filename == NULL || edata->funcname == NULL)
         return false;
 
-    for (int i = 0; i < lengthof(pg_stat_log_lifecycle_origins); i++)
+    for (size_t i = 0; i < lengthof(pg_stat_log_lifecycle_origins); i++)
     {
         const PgStatLogLifecycleOrigin *origin = &pg_stat_log_lifecycle_origins[i];
 
