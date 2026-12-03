@@ -745,8 +745,10 @@ pg_stat_log_startup_xact_cb(XactEvent event, void *arg)
 /*
  * emit_log_hook — intercept log messages for counting
  *
- * Always forwards to the previous hook in the chain. Only counts the
- * message if pg_stat_log is enabled and the severity meets the threshold.
+ * Forwards to the previous hook in the chain, except for a message logged
+ * while counting and in a process that cannot reach pgstat shared memory
+ * yet (the early returns below). Only counts the message if pg_stat_log is
+ * enabled and the severity meets the threshold.
  */
 static void
 pg_stat_log_emit_hook(ErrorData *edata)
