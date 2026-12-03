@@ -205,6 +205,8 @@ static int pending_connection_events[PGSTAT_LOG_NUM_EVENTS];
 /*
  * Accessor helpers
  */
+#define PGSTAT_LOG_HEADS_OFFSET(max_entries) (sizeof(PgStatLogSlot) * (Size) (max_entries))
+
 static inline PgStatLog *
 pg_stat_log_get_stats(PgStatLogShared *shmem)
 {
@@ -220,8 +222,20 @@ pg_stat_log_entries(PgStatLog *s)
 static inline int32 *
 pg_stat_log_heads(PgStatLog *s)
 {
-    return (int32 *) (s->data + sizeof(PgStatLogSlot) * (Size) s->max_entries);
+    return (int32 *) (s->data + PGSTAT_LOG_HEADS_OFFSET(s->max_entries));
 }
+
+static inline Size
+pg_stat_log_block_size(int max_entries)
+{
+    return offsetof(PgStatLog, data) + PGSTAT_LOG_HEADS_OFFSET(max_entries) +
+           sizeof(int32) * (Size) max_entries;
+}
+
+StaticAssertDecl(offsetof(PgStatLog, data) % sizeof(int64) == 0,
+                 "stats block payload must be 8-byte aligned");
+StaticAssertDecl(sizeof(PgStatLogSlot) % sizeof(int64) == 0,
+                 "entries must keep the heads array aligned");
 
 /*
  * Errcode name lookup
@@ -787,8 +801,7 @@ _PG_init(void)
         EnableQueryId();
 
     /* Compute sizes based on pg_stat_log.max_entries */
-    stats_block_size = offsetof(PgStatLog, data) + sizeof(PgStatLogSlot) * (Size) pg_stat_log_max +
-                       sizeof(int32) * (Size) pg_stat_log_max;
+    stats_block_size = pg_stat_log_block_size(pg_stat_log_max);
 
     shared_size = offsetof(PgStatLogShared, data) + stats_block_size;
 
