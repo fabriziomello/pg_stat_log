@@ -205,6 +205,8 @@ static int pending_connection_events[PGSTAT_LOG_NUM_EVENTS];
 /*
  * Accessor helpers
  */
+#define PGSTAT_LOG_HEADS_OFFSET(max_entries) (sizeof(PgStatLogSlot) * (Size) (max_entries))
+
 static inline PgStatLog *
 pg_stat_log_get_stats(PgStatLogShared *shmem)
 {
@@ -220,8 +222,20 @@ pg_stat_log_entries(PgStatLog *s)
 static inline int32 *
 pg_stat_log_heads(PgStatLog *s)
 {
-    return (int32 *) (s->data + sizeof(PgStatLogSlot) * (Size) s->max_entries);
+    return (int32 *) (s->data + PGSTAT_LOG_HEADS_OFFSET(s->max_entries));
 }
+
+static inline Size
+pg_stat_log_block_size(int max_entries)
+{
+    return offsetof(PgStatLog, data) + PGSTAT_LOG_HEADS_OFFSET(max_entries) +
+           sizeof(int32) * (Size) max_entries;
+}
+
+StaticAssertDecl(offsetof(PgStatLog, data) % sizeof(int64) == 0,
+                 "stats block payload must be 8-byte aligned");
+StaticAssertDecl(sizeof(PgStatLogSlot) % sizeof(int64) == 0,
+                 "entries must keep the heads array aligned");
 
 /*
  * Errcode name lookup
@@ -262,14 +276,51 @@ pg_stat_log_hash_key(BackendType backend_type, Oid dboid, Oid userid, int elevel
 }
 
 /*
- * PgStat_KindInfo — filled dynamically in _PG_init
+ * PgStat_KindInfo — callbacks and name are set statically; the size fields
+ * are filled in dynamically by _PG_init.
  */
 static void pg_stat_log_init_backend_cb(void);
 static void pg_stat_log_init_shmem_cb(void *stats);
 static void pg_stat_log_reset_all_cb(TimestampTz ts);
 static void pg_stat_log_snapshot_cb(void);
 
-static PgStat_KindInfo log_stats_kind;
+static PgStat_KindInfo log_stats_kind = {
+    .name            = PGSTAT_LOG_MODULE_NAME,
+    .fixed_amount    = true,
+    .write_to_file   = true,
+    .init_backend_cb = pg_stat_log_init_backend_cb,
+    .init_shmem_cb   = pg_stat_log_init_shmem_cb,
+    .reset_all_cb    = pg_stat_log_reset_all_cb,
+    .snapshot_cb     = pg_stat_log_snapshot_cb,
+};
+
+/*
+ * pg_stat_log_reset_state — empty the stats block and reset its metadata
+ *
+ * Caller must hold shmem->lock in LW_EXCLUSIVE mode. Does not log, so it is
+ * safe to call from paths that may already be inside emit_log_hook.
+ */
+static void
+pg_stat_log_reset_state(PgStatLogShared *shmem, TimestampTz ts)
+{
+    PgStatLog *s = pg_stat_log_get_stats(shmem);
+
+    Assert(LWLockHeldByMeInMode(&shmem->lock, LW_EXCLUSIVE));
+
+    /*
+     * After a stats file fails to load, the header holds whatever was read
+     * from the file, so set max_entries from the GUC before it is used to
+     * find the heads.
+     */
+    pgstat_begin_changecount_write(&shmem->changecount);
+    s->max_entries = pg_stat_log_max;
+    s->num_entries = 0;
+    memset(pg_stat_log_heads(s), 0xFF, sizeof(int32) * (Size) s->max_entries);
+    pgstat_end_changecount_write(&shmem->changecount);
+
+    shmem->stat_reset_timestamp = ts;
+    shmem->n_dropped            = 0;
+}
 
 /*
  * init_backend_cb — per-backend initialization
@@ -300,14 +351,7 @@ pg_stat_log_init_backend_cb(void)
 
         LWLockAcquire(&shmem->lock, LW_EXCLUSIVE);
 
-        pgstat_begin_changecount_write(&shmem->changecount);
-        s->max_entries = pg_stat_log_max;
-        s->num_entries = 0;
-        memset(pg_stat_log_heads(s), 0xFF, sizeof(int32) * (Size) s->max_entries);
-        pgstat_end_changecount_write(&shmem->changecount);
-
-        shmem->stat_reset_timestamp = GetCurrentTimestamp();
-        shmem->n_dropped            = 0;
+        pg_stat_log_reset_state(shmem, GetCurrentTimestamp());
 
         LWLockRelease(&shmem->lock);
     }
@@ -324,20 +368,16 @@ static void
 pg_stat_log_init_shmem_cb(void *stats)
 {
     PgStatLogShared *shmem = (PgStatLogShared *) stats;
-    PgStatLog       *s;
 
 #if PG_VERSION_NUM < 190000
     LWLockInitialize(&shmem->lock, LWLockNewTrancheId());
 #else
     LWLockInitialize(&shmem->lock, LWLockNewTrancheId(PGSTAT_LOG_TRANCHE_NAME));
 #endif
-    shmem->stat_reset_timestamp = GetCurrentTimestamp();
-    shmem->n_dropped            = 0;
 
-    s              = pg_stat_log_get_stats(shmem);
-    s->max_entries = pg_stat_log_max;
-    s->num_entries = 0;
-    memset(pg_stat_log_heads(s), 0xFF, sizeof(int32) * (Size) s->max_entries);
+    LWLockAcquire(&shmem->lock, LW_EXCLUSIVE);
+    pg_stat_log_reset_state(shmem, GetCurrentTimestamp());
+    LWLockRelease(&shmem->lock);
 }
 
 /*
@@ -373,25 +413,12 @@ static void
 pg_stat_log_reset_all_cb(TimestampTz ts)
 {
     PgStatLogShared *shmem;
-    PgStatLog       *s;
 
     shmem = (PgStatLogShared *) pgstat_get_custom_shmem_data(PGSTAT_KIND_LOG);
-    s     = pg_stat_log_get_stats(shmem);
 
     LWLockAcquire(&shmem->lock, LW_EXCLUSIVE);
 
-    /*
-     * After a stats file fails to load, the header holds whatever was read
-     * from the file, so size the block from the GUC instead.
-     */
-    pgstat_begin_changecount_write(&shmem->changecount);
-    s->max_entries = pg_stat_log_max;
-    s->num_entries = 0;
-    memset(pg_stat_log_heads(s), 0xFF, sizeof(int32) * (Size) s->max_entries);
-    pgstat_end_changecount_write(&shmem->changecount);
-
-    shmem->stat_reset_timestamp = ts;
-    shmem->n_dropped            = 0;
+    pg_stat_log_reset_state(shmem, ts);
 
     LWLockRelease(&shmem->lock);
 }
@@ -775,28 +802,14 @@ _PG_init(void)
         EnableQueryId();
 
     /* Compute sizes based on pg_stat_log.max_entries */
-    stats_block_size = offsetof(PgStatLog, data) + sizeof(PgStatLogSlot) * (Size) pg_stat_log_max +
-                       sizeof(int32) * (Size) pg_stat_log_max;
+    stats_block_size = pg_stat_log_block_size(pg_stat_log_max);
 
     shared_size = offsetof(PgStatLogShared, data) + stats_block_size;
 
-    /* Fill in the KindInfo struct — use memcpy because .name is const */
-    {
-        PgStat_KindInfo tmp = {
-            .name            = PGSTAT_LOG_MODULE_NAME,
-            .fixed_amount    = true,
-            .write_to_file   = true,
-            .shared_size     = shared_size,
-            .shared_data_off = offsetof(PgStatLogShared, data),
-            .shared_data_len = stats_block_size,
-            .init_backend_cb = pg_stat_log_init_backend_cb,
-            .init_shmem_cb   = pg_stat_log_init_shmem_cb,
-            .reset_all_cb    = pg_stat_log_reset_all_cb,
-            .snapshot_cb     = pg_stat_log_snapshot_cb,
-        };
-
-        memcpy(&log_stats_kind, &tmp, sizeof(PgStat_KindInfo));
-    }
+    /* Fill in the runtime fields; the callbacks and name are set statically */
+    log_stats_kind.shared_size     = shared_size;
+    log_stats_kind.shared_data_off = offsetof(PgStatLogShared, data);
+    log_stats_kind.shared_data_len = stats_block_size;
 
     pgstat_register_kind(PGSTAT_KIND_LOG, &log_stats_kind);
 
