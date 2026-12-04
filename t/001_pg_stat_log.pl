@@ -301,4 +301,166 @@ $num_entries = $node->safe_psql('postgres', q(
 ));
 ok($num_entries > 0, "new entries tracked after lowering max_entries");
 
+# Helpers for the tests below, which edit the stats file written at the last
+# clean stop.
+sub read_stats_file
+{
+	my ($file) = @_;
+
+	open my $fh, '<:raw', $file or die "could not read $file: $!";
+	local $/;
+	my $data = <$fh>;
+	close $fh;
+	return $data;
+}
+
+sub write_stats_file
+{
+	my ($file, $data) = @_;
+
+	open my $fh, '>:raw', $file or die "could not write $file: $!";
+	print $fh $data;
+	close $fh;
+}
+
+# Offset of the PgStatLog header (magic, layout version, max_entries,
+# num_entries) of a non-empty block, or -1 when there is none.
+sub find_log_block
+{
+	my ($data, $max_entries) = @_;
+	my $header = pack('LL', 0x50534C47, 1);
+	my $pos = -1;
+
+	while (($pos = index($data, $header, $pos + 1)) >= 0)
+	{
+		my ($file_max, $file_num) = unpack('ll', substr($data, $pos + 8, 8));
+		return $pos
+		  if $file_max == $max_entries && $file_num > 0 && $file_num <= $file_max;
+	}
+	return -1;
+}
+
+# ---------------------------------------------------------------
+# Test 8: Stats discarded when the persisted layout header is corrupt
+# ---------------------------------------------------------------
+
+$max_entries = $node->safe_psql('postgres', q(
+	SELECT max_entries FROM pg_stat_log_info()
+));
+
+$node->stop;
+
+my $statfile = $node->data_dir . '/pg_stat/pgstat.stat';
+my $statdata = read_stats_file($statfile);
+
+# Corrupt the magic of the PgStatLog header.
+my $pos = find_log_block($statdata, $max_entries);
+ok($pos >= 0, "found the pg_stat_log block in the stats file");
+BAIL_OUT("could not locate the pg_stat_log block in $statfile") if $pos < 0;
+
+substr($statdata, $pos, 4) = pack('L', 0);
+write_stats_file($statfile, $statdata);
+
+my $log_offset_corrupt = -s $node->logfile;
+$node->start;
+
+$num_entries = $node->safe_psql('postgres', q(
+	SELECT num_entries FROM pg_stat_log_info()
+));
+is($num_entries, "0", "persisted stats discarded after header corruption");
+ok($node->log_contains(qr/pg_stat_log: discarding persisted stats/, $log_offset_corrupt),
+	"corrupt persisted block is reported as discarded");
+
+# ---------------------------------------------------------------
+# Test 9: Stats file written with the block layout before the tag
+# ---------------------------------------------------------------
+
+# Without the magic and the layout version the block is 8 bytes shorter, as
+# in a stats file written by 0.3. PostgreSQL cannot parse such a file and
+# logs a WARNING before it resets the stats, while the block still holds the
+# misaligned header read from the file. Counting that WARNING must not use it.
+$node->safe_psql('postgres', q{
+	DO $$ BEGIN RAISE WARNING 'before the layout change'; END $$;
+});
+$node->stop;
+
+$statdata = read_stats_file($statfile);
+$pos = find_log_block($statdata, $max_entries);
+BAIL_OUT("could not locate the pg_stat_log block in $statfile") if $pos < 0;
+
+substr($statdata, $pos, 8) = '';
+write_stats_file($statfile, $statdata);
+
+$node->start;
+
+$num_entries = $node->safe_psql('postgres', q(
+	SELECT num_entries FROM pg_stat_log_info()
+));
+is($num_entries, "0", "server starts and discards stats with the untagged layout");
+
+# ---------------------------------------------------------------
+# Test 10: A bucket chain that loops back is discarded when walked
+# ---------------------------------------------------------------
+
+# Every slot links to an older one, so the walk stops at a link that does
+# not. Without that, a restored chain that loops back would never end.
+$node->safe_psql('postgres', q(SELECT pg_stat_log_reset()));
+$node->safe_psql('postgres', q{
+	DO $$ BEGIN RAISE WARNING 'before the loop' USING ERRCODE = 'Z0001'; END $$;
+});
+$node->stop;
+
+$statdata = read_stats_file($statfile);
+$pos = find_log_block($statdata, $max_entries);
+BAIL_OUT("could not locate the pg_stat_log block in $statfile") if $pos < 0;
+
+# Point every bucket at slot 0, and slot 0 at itself. The header takes 16
+# bytes and each slot 40, starting with its next link.
+my $entries_pos = $pos + 16;
+substr($statdata, $entries_pos, 4) = pack('l', 0);
+substr($statdata, $entries_pos + 40 * $max_entries, 4 * $max_entries) =
+  pack('l', 0) x $max_entries;
+write_stats_file($statfile, $statdata);
+
+$node->start;
+
+# A walk that never ends would hang here, so do not wait for it forever.
+$node->safe_psql('postgres', q{
+	DO $$ BEGIN RAISE WARNING 'after the loop' USING ERRCODE = 'Z0002'; END $$;
+}, timeout => $PostgreSQL::Test::Utils::timeout_default);
+$result = $node->safe_psql('postgres', q(
+	SELECT string_agg(sqlerrcode || ':' || count, ',' ORDER BY sqlerrcode)
+	FROM pg_stat_log_data() WHERE sqlerrcode LIKE 'Z%'
+));
+is($result, "Z0002:1", "looping bucket chain is discarded when a message walks it");
+
+# ---------------------------------------------------------------
+# Test 11: A corrupt block is not listed in single-user mode
+# ---------------------------------------------------------------
+
+# A single-user backend restores the stats file after its init_backend_cb
+# has run, so nothing checks the block before pg_stat_log_data() lists it.
+$node->stop;
+
+$statdata = read_stats_file($statfile);
+$pos = find_log_block($statdata, $max_entries);
+BAIL_OUT("could not locate the pg_stat_log block in $statfile") if $pos < 0;
+
+# num_entries far beyond max_entries, with the file framing intact
+substr($statdata, $pos + 12, 4) = pack('l', 1 << 30);
+write_stats_file($statfile, $statdata);
+
+my $single_out = '';
+run_log(
+	[
+		'postgres', '--single', '-F',
+		'-c' => 'exit_on_error=true',
+		'-D' => $node->data_dir,
+		'postgres'
+	],
+	'<' => \"SELECT count(*) FROM pg_stat_log_data();\n",
+	'>' => \$single_out);
+like($single_out, qr/count = "0"/,
+	"single-user mode lists no entries from a corrupt block");
+
 done_testing();

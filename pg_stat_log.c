@@ -109,6 +109,16 @@ typedef struct PgStatLogKey
 } PgStatLogKey;
 
 /*
+ * Identifies the persisted PgStatLog layout.  Bump the version whenever the
+ * block or its slot layout changes, or pg_stat_log_hash_key() does: the
+ * bucket chains are persisted with the slots, so restored entries would sit
+ * in the wrong buckets.  max_entries only catches changes to the block
+ * length.
+ */
+#define PGSTAT_LOG_LAYOUT_MAGIC   0x50534C47 /* "PSLG" */
+#define PGSTAT_LOG_LAYOUT_VERSION 1
+
+/*
  * Stats data block. Variable-length: a header followed by a payload laid out
  * as (entries first to keep 8-byte alignment without padding):
  *
@@ -134,9 +144,11 @@ typedef struct PgStatLogKey
  */
 typedef struct PgStatLog
 {
-    int  max_entries;
-    int  num_entries;
-    char data[FLEXIBLE_ARRAY_MEMBER];
+    uint32 magic;
+    uint32 layout_version;
+    int    max_entries;
+    int    num_entries;
+    char   data[FLEXIBLE_ARRAY_MEMBER];
 } PgStatLog;
 
 /*
@@ -262,6 +274,20 @@ StaticAssertDecl(sizeof(PgStatLogSlot) % sizeof(int64) == 0,
                  "entries must keep the heads array aligned");
 
 /*
+ * pg_stat_log_header_is_valid — can the header of the stats block be used?
+ *
+ * The block is restored from the stats file with a raw read, so its header
+ * must match this build before max_entries is used to locate the payload.
+ */
+static inline bool
+pg_stat_log_header_is_valid(const PgStatLog *s)
+{
+    return s->magic == PGSTAT_LOG_LAYOUT_MAGIC && s->layout_version == PGSTAT_LOG_LAYOUT_VERSION &&
+           s->max_entries == pg_stat_log_max && s->num_entries >= 0 &&
+           s->num_entries <= s->max_entries;
+}
+
+/*
  * Errcode name lookup
  */
 static int
@@ -300,7 +326,8 @@ pg_stat_log_errcode_name(int sqlerrcode)
 
 /*
  * Hash function for slot lookup — combines all key fields into a uint32
- * used to pick a chain bucket (hash % max_entries).
+ * used to pick a chain bucket (hash % max_entries).  Part of the persisted
+ * layout: see PGSTAT_LOG_LAYOUT_VERSION.
  */
 static inline uint32
 pg_stat_log_hash_key(const PgStatLogKey *key)
@@ -330,20 +357,34 @@ pg_stat_log_slot_matches(const PgStatLogSlot *slot, const PgStatLogKey *key)
 /*
  * pg_stat_log_find_slot — find the slot for a key in a bucket chain
  *
- * Returns NULL when the key is not present.
+ * Returns NULL when the key is not present. A slot only ever links to an
+ * older one, so a link that leaves the live slots or fails to move to an
+ * older slot means the chain is corrupt: *corrupt is set and NULL returned.
  */
 static PgStatLogSlot *
-pg_stat_log_find_slot(PgStatLog *s, uint32 bucket, const PgStatLogKey *key)
+pg_stat_log_find_slot(PgStatLog *s, uint32 bucket, const PgStatLogKey *key, bool *corrupt)
 {
     PgStatLogSlot *entries = pg_stat_log_entries(s);
+    int32          limit   = s->num_entries;
     int32          idx     = pg_stat_log_heads(s)[bucket];
+
+    *corrupt = false;
 
     for (; idx != -1; idx = entries[idx].next)
     {
-        PgStatLogSlot *slot = &entries[idx];
+        PgStatLogSlot *slot;
 
+        if (idx < 0 || idx >= limit)
+        {
+            *corrupt = true;
+            return NULL;
+        }
+
+        slot = &entries[idx];
         if (pg_stat_log_slot_matches(slot, key))
             return slot;
+
+        limit = idx;
     }
 
     return NULL;
@@ -387,8 +428,10 @@ pg_stat_log_reset_state(PgStatLogShared *shmem, TimestampTz ts)
      * find the heads.
      */
     pgstat_begin_changecount_write(&shmem->changecount);
-    s->max_entries = pg_stat_log_max;
-    s->num_entries = 0;
+    s->magic          = PGSTAT_LOG_LAYOUT_MAGIC;
+    s->layout_version = PGSTAT_LOG_LAYOUT_VERSION;
+    s->max_entries    = pg_stat_log_max;
+    s->num_entries    = 0;
     memset(pg_stat_log_heads(s), 0xFF, sizeof(int32) * (Size) s->max_entries);
     pgstat_end_changecount_write(&shmem->changecount);
 
@@ -399,36 +442,50 @@ pg_stat_log_reset_state(PgStatLogShared *shmem, TimestampTz ts)
 /*
  * init_backend_cb — per-backend initialization
  *
- * Runs in every backend after the stats file has been loaded by the
- * startup process. Validates that persisted max_entries matches the
- * current GUC. A changed pg_stat_log.max_entries changes the length of the
- * persisted block, so PostgreSQL cannot parse the stats file, discards it
- * and calls reset_all_cb, which rebuilds the block. This check is a safety
- * net against a restored block with a stale layout.
+ * Runs in every process that attaches to the stats system, including the
+ * startup process before it restores the stats file. Processes started
+ * after the restore discard a block whose header does not match this build
+ * here; in those started before it, pg_stat_log_count() does.
  */
 static void
 pg_stat_log_init_backend_cb(void)
 {
     PgStatLogShared *shmem;
     PgStatLog       *s;
+    uint32           magic;
+    uint32           layout_version;
+    int              max_entries;
+    int              num_entries;
+    bool             valid;
 
     shmem = (PgStatLogShared *) pgstat_get_custom_shmem_data(PGSTAT_KIND_LOG);
     s     = pg_stat_log_get_stats(shmem);
 
-    if (s->max_entries != pg_stat_log_max)
-    {
-        elog(LOG,
-             "pg_stat_log: discarding persisted stats "
-             "(max_entries changed from %d to %d)",
-             s->max_entries,
-             pg_stat_log_max);
+    LWLockAcquire(&shmem->lock, LW_EXCLUSIVE);
 
-        LWLockAcquire(&shmem->lock, LW_EXCLUSIVE);
+    magic          = s->magic;
+    layout_version = s->layout_version;
+    max_entries    = s->max_entries;
+    num_entries    = s->num_entries;
 
+    valid = pg_stat_log_header_is_valid(s);
+    if (!valid)
         pg_stat_log_reset_state(shmem, GetCurrentTimestamp());
 
-        LWLockRelease(&shmem->lock);
-    }
+    LWLockRelease(&shmem->lock);
+
+    /*
+     * Log only now: counting this message takes the lock, and must see the
+     * rebuilt block.
+     */
+    if (!valid)
+        elog(LOG,
+             "pg_stat_log: discarding persisted stats "
+             "(magic 0x%x, layout %u, max_entries %d, num_entries %d)",
+             magic,
+             layout_version,
+             max_entries,
+             num_entries);
 }
 
 /*
@@ -532,15 +589,27 @@ pg_stat_log_count(const PgStatLogKey *key)
     PgStatLogSlot   *slot;
     int32           *heads;
     uint32           bucket;
+    bool             corrupt;
 
     shmem = (PgStatLogShared *) pgstat_get_custom_shmem_data(PGSTAT_KIND_LOG);
 
     LWLockAcquire(&shmem->lock, LW_EXCLUSIVE);
 
-    s      = pg_stat_log_get_stats(shmem);
+    s = pg_stat_log_get_stats(shmem);
+
+    /*
+     * PostgreSQL logs a WARNING about a stats file it cannot parse before it
+     * resets the block, so this can run on whatever the file held.
+     */
+    if (!pg_stat_log_header_is_valid(s))
+        pg_stat_log_reset_state(shmem, GetCurrentTimestamp());
+
     bucket = pg_stat_log_hash_key(key) % s->max_entries;
 
-    slot = pg_stat_log_find_slot(s, bucket, key);
+    slot = pg_stat_log_find_slot(s, bucket, key, &corrupt);
+    if (corrupt)
+        pg_stat_log_reset_state(shmem, GetCurrentTimestamp());
+
     if (slot != NULL)
     {
         pgstat_begin_changecount_write(&shmem->changecount);
@@ -969,6 +1038,13 @@ pg_stat_log_data_internal(FunctionCallInfo fcinfo, PgStatLogApiVersion api_versi
         api_version == PGSTAT_LOG_V0_1 ? PGSTAT_LOG_DATA_COLS_V0_1 : PGSTAT_LOG_DATA_COLS_V0_3;
     if (rsinfo->setDesc->natts != expected_cols)
         elog(ERROR, "incorrect number of output arguments");
+
+    /*
+     * A single-user backend restores the stats file after its init_backend_cb
+     * has run, so nothing may have checked this block yet.
+     */
+    if (!pg_stat_log_header_is_valid(snap))
+        return;
 
     entries = pg_stat_log_entries(snap);
 
