@@ -434,4 +434,33 @@ $result = $node->safe_psql('postgres', q(
 ));
 is($result, "Z0002:1", "looping bucket chain is discarded when a message walks it");
 
+# ---------------------------------------------------------------
+# Test 11: A corrupt block is not listed in single-user mode
+# ---------------------------------------------------------------
+
+# A single-user backend restores the stats file after its init_backend_cb
+# has run, so nothing checks the block before pg_stat_log_data() lists it.
+$node->stop;
+
+$statdata = read_stats_file($statfile);
+$pos = find_log_block($statdata, $max_entries);
+BAIL_OUT("could not locate the pg_stat_log block in $statfile") if $pos < 0;
+
+# num_entries far beyond max_entries, with the file framing intact
+substr($statdata, $pos + 12, 4) = pack('l', 1 << 30);
+write_stats_file($statfile, $statdata);
+
+my $single_out = '';
+run_log(
+	[
+		'postgres', '--single', '-F',
+		'-c' => 'exit_on_error=true',
+		'-D' => $node->data_dir,
+		'postgres'
+	],
+	'<' => \"SELECT count(*) FROM pg_stat_log_data();\n",
+	'>' => \$single_out);
+like($single_out, qr/count = "0"/,
+	"single-user mode lists no entries from a corrupt block");
+
 done_testing();

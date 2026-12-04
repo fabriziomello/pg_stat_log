@@ -1039,6 +1039,13 @@ pg_stat_log_data_internal(FunctionCallInfo fcinfo, PgStatLogApiVersion api_versi
     if (rsinfo->setDesc->natts != expected_cols)
         elog(ERROR, "incorrect number of output arguments");
 
+    /*
+     * A single-user backend restores the stats file after its init_backend_cb
+     * has run, so nothing may have checked this block yet.
+     */
+    if (!pg_stat_log_header_is_valid(snap))
+        return;
+
     entries = pg_stat_log_entries(snap);
 
     for (i = 0; i < snap->num_entries; i++)
