@@ -264,20 +264,38 @@ StaticAssertDecl(sizeof(PgStatLogSlot) % sizeof(int64) == 0,
 /*
  * Errcode name lookup
  */
+static int
+pg_stat_log_errcode_cmp(const void *a, const void *b)
+{
+    const PgStatLogErrCode *ea = (const PgStatLogErrCode *) a;
+    const PgStatLogErrCode *eb = (const PgStatLogErrCode *) b;
+
+    if (ea->sqlerrcode < eb->sqlerrcode)
+        return -1;
+    if (ea->sqlerrcode > eb->sqlerrcode)
+        return 1;
+    return 0;
+}
+
 static const char *
 pg_stat_log_errcode_name(int sqlerrcode)
 {
+    const PgStatLogErrCode  key = {sqlerrcode, NULL};
+    const PgStatLogErrCode *found;
+
     for (int i = 0; i < PGSTAT_LOG_NUM_EVENTS; i++)
     {
         if (pg_stat_log_lifecycle_codes[i].sqlerrcode == sqlerrcode)
             return pg_stat_log_lifecycle_codes[i].name;
     }
-    for (int i = 0; pg_stat_log_errcodes[i].name != NULL; i++)
-    {
-        if (pg_stat_log_errcodes[i].sqlerrcode == sqlerrcode)
-            return pg_stat_log_errcodes[i].name;
-    }
-    return NULL;
+
+    found = bsearch(&key,
+                    pg_stat_log_errcodes,
+                    lengthof(pg_stat_log_errcodes),
+                    sizeof(PgStatLogErrCode),
+                    pg_stat_log_errcode_cmp);
+
+    return found != NULL ? found->name : NULL;
 }
 
 /*
@@ -569,7 +587,7 @@ pg_stat_log_classify_lifecycle(const ErrorData *edata, PgStatLogLifecycleEvent *
         edata->filename == NULL || edata->funcname == NULL)
         return false;
 
-    for (int i = 0; i < lengthof(pg_stat_log_lifecycle_origins); i++)
+    for (size_t i = 0; i < lengthof(pg_stat_log_lifecycle_origins); i++)
     {
         const PgStatLogLifecycleOrigin *origin = &pg_stat_log_lifecycle_origins[i];
 
@@ -727,12 +745,18 @@ pg_stat_log_startup_xact_cb(XactEvent event, void *arg)
 /*
  * emit_log_hook — intercept log messages for counting
  *
- * Always forwards to the previous hook in the chain. Only counts the
- * message if pg_stat_log is enabled and the severity meets the threshold.
+ * Forwards to the previous hook in the chain, except for a message logged
+ * while counting and in a process that cannot reach pgstat shared memory
+ * yet (the early returns below). Only counts the message if pg_stat_log is
+ * enabled and the severity meets the threshold.
  */
 static void
 pg_stat_log_emit_hook(ErrorData *edata)
 {
+    /*
+     * A message logged while counting re-enters this hook. Skip it entirely,
+     * including the previous hook, so counting cannot recurse.
+     */
     if (in_emit_log_hook)
         return;
 
@@ -1036,6 +1060,12 @@ pg_stat_log_info(PG_FUNCTION_ARGS)
     s     = pg_stat_log_get_stats(shmem);
 
     LWLockAcquire(&shmem->lock, LW_SHARED);
+
+    /*
+     * max_entries and num_entries sit inside the changecounted stats block,
+     * but every writer holds this lock exclusively, so a shared lock is
+     * enough to read a consistent header here.
+     */
     values[0] = Int32GetDatum(s->max_entries);
     values[1] = Int32GetDatum(s->num_entries);
     values[2] = Int64GetDatum((int64) shmem->n_dropped);
